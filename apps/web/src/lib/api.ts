@@ -25,17 +25,19 @@ export async function investigate(req: InvestigateRequest): Promise<InvestigateR
 
 export interface FeedItem {
   case_id: string;
-  project_name: string;
+  project_id: string;
+  name: string;
   symbol: string | null;
   chain: string;
-  primary_contract: string | null;
-  verdict: string;
-  credibility_score: number;
+  contract: string | null;
+  verdict: string | null;
+  credibility_score: number | null;
   confidence: number | null;
-  version: number;
-  published_at: string;
+  trigger_source: string;
+  investigated_at: string | null;
   bags_launched: boolean;
-  bags_trade_url: string | null;
+  bags_partner_cta: string | null;
+  market_cap: number | null;
   top_findings: string[];
 }
 
