@@ -787,7 +787,7 @@ def _calculate_signals(
         # 5) High holder concentration on fresh token = insider pre-loading
         top_holders = evidence.get("top_holders") or []
         if top_holders and listing_age_days < 7:
-            top_pct = sum(h.get("pct_supply", 0) for h in top_holders[:5])
+            top_pct = sum(h.get("percentage", 0) for h in top_holders[:5])
             if top_pct > 80:
                 pump_risk += 0.2
             elif top_pct > 60:
