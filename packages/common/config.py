@@ -72,6 +72,12 @@ class Settings:
     x_agent_username: str = field(
         default_factory=lambda: os.environ.get("X_AGENT_USERNAME", "")
     )
+    x_daily_reply_limit: int = field(
+        default_factory=lambda: int(os.environ.get("X_DAILY_REPLY_LIMIT", "25"))
+    )
+    public_web_url: str = field(
+        default_factory=lambda: os.environ.get("PUBLIC_WEB_URL", "").rstrip("/")
+    )
     bags_api_key: str = field(
         default_factory=lambda: os.environ.get("BAGS_API_KEY", "")
     )
