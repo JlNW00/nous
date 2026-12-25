@@ -10,6 +10,7 @@ No API key required — uses standard DNS and HTTP requests.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import logging
 import socket
@@ -40,6 +41,30 @@ SKIP_DOMAINS = {
 }
 
 
+MAX_BODY_BYTES = 256 * 1024  # scoring only needs to know the page isn't empty
+MAX_REDIRECTS = 5
+
+
+def _is_skipped(domain: str) -> bool:
+    """True for a listed domain or its subdomains, not lookalikes ("netflix.com" vs "x.com")."""
+    return any(domain == skip or domain.endswith(f".{skip}") for skip in SKIP_DOMAINS)
+
+
+def _require_public_host(request: httpx.Request) -> None:
+    """Probed URLs come from token metadata, so only public addresses are allowed.
+
+    Runs for each redirect hop too. The name is resolved again on connect, so
+    pair this with network egress rules where that gap matters.
+    """
+    host = request.url.host
+    try:
+        infos = socket.getaddrinfo(host, None, socket.AF_UNSPEC)
+    except (socket.gaierror, UnicodeError) as exc:
+        raise httpx.ConnectError(f"cannot resolve {host}", request=request) from exc
+    if not all(ipaddress.ip_address(info[4][0]).is_global for info in infos):
+        raise httpx.UnsupportedProtocol(f"non-public address for {host}", request=request)
+
+
 class InfrastructureAdapter:
     """DNS and HTTP probing for project websites."""
 
@@ -47,6 +72,8 @@ class InfrastructureAdapter:
         self.client = httpx.Client(
             timeout=10,
             follow_redirects=True,
+            max_redirects=MAX_REDIRECTS,
+            event_hooks={"request": [_require_public_host]},
             headers={"User-Agent": "CryptoInvestigator/0.1"},
         )
 
@@ -111,7 +138,12 @@ class InfrastructureAdapter:
         for attempt_url in [probe_url, probe_url.replace("https://", "http://", 1)]:
             try:
                 start = time.monotonic()
-                resp = self.client.get(attempt_url)
+                size = 0
+                with self.client.stream("GET", attempt_url) as resp:
+                    for chunk in resp.iter_bytes():
+                        size += len(chunk)
+                        if size >= MAX_BODY_BYTES:
+                            break
                 elapsed_ms = (time.monotonic() - start) * 1000
 
                 result["http_status"] = resp.status_code
@@ -120,7 +152,7 @@ class InfrastructureAdapter:
                 result["is_https"] = str(resp.url).startswith("https")
                 result["has_valid_tls"] = result["is_https"]
                 result["server_header"] = resp.headers.get("server")
-                result["content_length"] = len(resp.content)
+                result["content_length"] = min(size, MAX_BODY_BYTES)
                 break
 
             except httpx.ConnectError:
@@ -147,7 +179,7 @@ class InfrastructureAdapter:
         for url in urls:
             parsed = urlparse(url if "://" in url else f"https://{url}")
             domain = (parsed.hostname or "").lower()
-            if domain and not any(domain.endswith(skip) for skip in SKIP_DOMAINS):
+            if domain and not _is_skipped(domain):
                 filtered.append(url)
 
         if not filtered:
