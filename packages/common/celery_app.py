@@ -6,10 +6,20 @@ from celery import Celery
 
 from packages.common.config import settings
 
+
+def _celery_redis_url(url: str) -> str:
+    """Celery refuses rediss:// URLs (Upstash, Redis Cloud) without ssl_cert_reqs."""
+    if url.startswith("rediss://") and "ssl_cert_reqs" not in url:
+        return f"{url}{'&' if '?' in url else '?'}ssl_cert_reqs=CERT_REQUIRED"
+    return url
+
+
+_redis_url = _celery_redis_url(settings.redis_url)
+
 celery_app = Celery(
     "investigator",
-    broker=settings.redis_url,
-    backend=settings.redis_url,
+    broker=_redis_url,
+    backend=_redis_url,
 )
 
 celery_app.conf.beat_schedule = {
