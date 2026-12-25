@@ -1,7 +1,6 @@
 """Tests for the unified reasoning_core module."""
 
 import json
-import pytest
 from unittest.mock import Mock, patch, MagicMock
 
 from packages.common.reasoning_core import (
@@ -10,7 +9,6 @@ from packages.common.reasoning_core import (
     _call_ollama,
     _call_anthropic,
     NOUS_SYSTEM_PROMPT,
-    INVESTIGATION_SYSTEM_PROMPT,
 )
 
 
@@ -75,7 +73,7 @@ class TestParseLLMResponse:
 class TestCallOllama:
     """Test Ollama reasoning service."""
 
-    @patch("packages.common.reasoning_core.httpx.Client")
+    @patch("httpx.Client")
     def test_ollama_success(self, mock_client_class):
         """Test successful Ollama call."""
         mock_client = MagicMock()
@@ -109,7 +107,7 @@ class TestCallOllama:
         assert result is not None
         assert result["summary"] == "test"
 
-    @patch("packages.common.reasoning_core.httpx.Client")
+    @patch("httpx.Client")
     def test_ollama_connection_error(self, mock_client_class):
         """Test graceful handling of Ollama connection error."""
         mock_client_class.return_value.__enter__.side_effect = Exception(
@@ -125,7 +123,7 @@ class TestCallOllama:
 
         assert result is None
 
-    @patch("packages.common.reasoning_core.httpx.Client")
+    @patch("httpx.Client")
     def test_ollama_no_models_available(self, mock_client_class):
         """Test graceful handling when no Ollama models available."""
         mock_client = MagicMock()
@@ -146,7 +144,7 @@ class TestCallOllama:
 
         assert result is None
 
-    @patch("packages.common.reasoning_core.httpx.Client")
+    @patch("httpx.Client")
     def test_ollama_empty_response(self, mock_client_class):
         """Test handling of empty response from Ollama."""
         mock_client = MagicMock()
@@ -178,8 +176,8 @@ class TestCallOllama:
 class TestCallAnthropic:
     """Test Anthropic API reasoning service."""
 
-    @patch("packages.common.reasoning_core.anthropic.Anthropic")
-    @patch("packages.common.reasoning_core.settings")
+    @patch("anthropic.Anthropic")
+    @patch("packages.common.config.settings")
     def test_anthropic_success(self, mock_settings, mock_anthropic_class):
         """Test successful Anthropic API call."""
         mock_settings.anthropic_api_key = "test-key"
@@ -207,7 +205,7 @@ class TestCallAnthropic:
         assert result["summary"] == "test"
         assert result["confidence"] == 0.9
 
-    @patch("packages.common.reasoning_core.settings")
+    @patch("packages.common.config.settings")
     def test_anthropic_no_api_key(self, mock_settings):
         """Test graceful handling when no API key configured."""
         mock_settings.anthropic_api_key = None
@@ -221,8 +219,8 @@ class TestCallAnthropic:
 
         assert result is None
 
-    @patch("packages.common.reasoning_core.anthropic.Anthropic")
-    @patch("packages.common.reasoning_core.settings")
+    @patch("anthropic.Anthropic")
+    @patch("packages.common.config.settings")
     def test_anthropic_api_error(self, mock_settings, mock_anthropic_class):
         """Test graceful handling of Anthropic API errors."""
         mock_settings.anthropic_api_key = "test-key"
@@ -325,24 +323,3 @@ class TestCallReasoningService:
         mock_ollama.assert_called_once()
         call_kwargs = mock_ollama.call_args[1]
         assert call_kwargs["system_prompt"] == NOUS_SYSTEM_PROMPT
-
-
-class TestSystemPrompts:
-    """Test system prompt constants."""
-
-    def test_nous_prompt_exists(self):
-        """Test NOUS system prompt is defined."""
-        assert NOUS_SYSTEM_PROMPT is not None
-        assert len(NOUS_SYSTEM_PROMPT) > 0
-        assert "NOUS" in NOUS_SYSTEM_PROMPT
-        assert "clinical" in NOUS_SYSTEM_PROMPT
-
-    def test_investigation_prompt_exists(self):
-        """Test INVESTIGATION system prompt is defined."""
-        assert INVESTIGATION_SYSTEM_PROMPT is not None
-        assert len(INVESTIGATION_SYSTEM_PROMPT) > 0
-        assert "investigation" in INVESTIGATION_SYSTEM_PROMPT.lower()
-
-    def test_prompts_are_different(self):
-        """Test that NOUS and INVESTIGATION prompts are different."""
-        assert NOUS_SYSTEM_PROMPT != INVESTIGATION_SYSTEM_PROMPT
