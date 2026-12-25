@@ -13,6 +13,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from packages.common.enums import CaseStatus, SignalName, Verdict
@@ -99,9 +100,14 @@ def run_investigation(db: Session, case: Case, project: Project) -> dict[str, An
         if reasoning_output.get("summary"):
             report_json["executive_summary"] = reasoning_output["summary"]
 
+    # Re-investigations append a version: (case_id, version) is unique.
+    latest_version = (
+        db.query(func.max(Report.version)).filter(Report.case_id == case.case_id).scalar()
+    ) or 0
+
     report = Report(
         case_id=case.case_id,
-        version=1,
+        version=latest_version + 1,
         verdict=scoring_result.verdict.value,
         credibility_score=scoring_result.risk_score,
         confidence=scoring_result.coverage,

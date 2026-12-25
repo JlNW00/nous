@@ -184,7 +184,13 @@ async def get_latest_report(case_id: uuid.UUID, db: AsyncSession = Depends(get_d
         raise HTTPException(status_code=404, detail="No report found for this case")
 
     # Fetch signals
-    sig_result = await db.execute(select(Signal).where(Signal.case_id == case_id))
+    # Latest value per signal: re-investigations add a new row for each.
+    sig_result = await db.execute(
+        select(Signal)
+        .where(Signal.case_id == case_id)
+        .distinct(Signal.signal_name)
+        .order_by(Signal.signal_name, Signal.calculated_at.desc())
+    )
     signals = [
         SignalDetail(
             signal_name=s.signal_name,
