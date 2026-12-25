@@ -232,23 +232,27 @@ async def search_projects(
     )
     projects = result.scalars().all()
 
-    summaries: list[ProjectSummary] = []
-    for p in projects:
+    aliases: dict[uuid.UUID, list[str]] = {p.project_id: [] for p in projects}
+    if projects:
         alias_result = await db.execute(
-            select(ProjectAlias.alias_value).where(ProjectAlias.project_id == p.project_id)
-        )
-        aliases = [a for a in alias_result.scalars().all()]
-        summaries.append(
-            ProjectSummary(
-                project_id=p.project_id,
-                canonical_name=p.canonical_name,
-                symbol=p.symbol,
-                chain=p.chain,
-                primary_contract=p.primary_contract,
-                aliases=aliases,
+            select(ProjectAlias.project_id, ProjectAlias.alias_value).where(
+                ProjectAlias.project_id.in_(aliases)
             )
         )
-    return summaries
+        for project_id, alias_value in alias_result:
+            aliases[project_id].append(alias_value)
+
+    return [
+        ProjectSummary(
+            project_id=p.project_id,
+            canonical_name=p.canonical_name,
+            symbol=p.symbol,
+            chain=p.chain,
+            primary_contract=p.primary_contract,
+            aliases=aliases[p.project_id],
+        )
+        for p in projects
+    ]
 
 
 # ── GET /entities/{entity_id} — §15 ────────────────────────────────────────
@@ -359,36 +363,49 @@ async def get_feed(
     Returns most recent investigations with verdict badges.
     """
     result = await db.execute(
-        select(Report, Case, Project)
+        # Pull only the fields the feed shows, not the whole report document.
+        select(
+            Report.credibility_score,
+            Report.verdict,
+            Report.confidence,
+            Report.created_at,
+            Report.report_json["top_findings"].label("top_findings"),
+            Report.report_json["bags"]["bags_launched"].label("bags_launched"),
+            Report.report_json["market_data"]["market_cap"].label("market_cap"),
+            Report.report_json["bags_partner_cta"].label("bags_partner_cta"),
+            Case.case_id,
+            Case.trigger_source,
+            Project.project_id,
+            Project.canonical_name,
+            Project.symbol,
+            Project.chain,
+            Project.primary_contract,
+        )
         .join(Case, Report.case_id == Case.case_id)
         .join(Project, Case.project_id == Project.project_id)
         .order_by(Report.created_at.desc())
         .limit(limit)
     )
-    rows = result.all()
-
-    feed: list[dict[str, Any]] = []
-    for report, case, project in rows:
-        report_data = report.report_json or {}
-        feed.append({
-            "case_id": str(case.case_id),
-            "project_id": str(project.project_id),
-            "name": project.canonical_name,
-            "symbol": project.symbol,
-            "chain": project.chain,
-            "contract": project.primary_contract,
-            "credibility_score": report.credibility_score,
-            "verdict": report.verdict,
-            "confidence": report.confidence,
-            "trigger_source": case.trigger_source,
-            "investigated_at": report.created_at.isoformat() if report.created_at else None,
-            "top_findings": report_data.get("top_findings", [])[:3],
-            "bags_launched": (report_data.get("bags") or {}).get("bags_launched", False),
-            "market_cap": (report_data.get("market_data") or {}).get("market_cap"),
-            "bags_partner_cta": report_data.get("bags_partner_cta"),
-        })
-
-    return feed
+    return [
+        {
+            "case_id": str(row.case_id),
+            "project_id": str(row.project_id),
+            "name": row.canonical_name,
+            "symbol": row.symbol,
+            "chain": row.chain,
+            "contract": row.primary_contract,
+            "credibility_score": row.credibility_score,
+            "verdict": row.verdict,
+            "confidence": row.confidence,
+            "trigger_source": row.trigger_source,
+            "investigated_at": row.created_at.isoformat() if row.created_at else None,
+            "top_findings": (row.top_findings or [])[:3],
+            "bags_launched": bool(row.bags_launched),
+            "market_cap": row.market_cap,
+            "bags_partner_cta": row.bags_partner_cta,
+        }
+        for row in result
+    ]
 
 
 # ── GET /partner/stats — Partner fee earnings from Bags (§15) ────────────
