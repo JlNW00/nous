@@ -70,5 +70,5 @@ celery_app.autodiscover_tasks([
     "workers.signals",
     "workers.reasoning",
     "workers.reporting",
-    "agents.poster",
 ])
+celery_app.autodiscover_tasks(["agents.poster"], related_name="twitter")
