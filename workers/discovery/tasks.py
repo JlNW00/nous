@@ -53,22 +53,26 @@ def poll_bags_launches(self) -> dict:
         logger.info("No new launches from Bags")
         return {"status": "ok", "new_cases": 0}
 
-    new_cases = 0
+    pending: list[list[str]] = []
 
     with get_sync_session() as db:
+        addresses = [t["token_address"] for t in launches if t.get("token_address")]
+        known = {
+            contract
+            for (contract,) in db.query(Project.primary_contract).filter(
+                Project.primary_contract.in_(addresses)
+            )
+        }
+
         for token in launches:
             token_address = token.get("token_address")
             if not token_address:
                 continue
 
             # Dedup: skip if we already have this contract
-            existing = (
-                db.query(Project)
-                .filter(Project.primary_contract == token_address)
-                .first()
-            )
-            if existing:
+            if token_address in known:
                 continue
+            known.add(token_address)
 
             # Priority scoring: volume velocity + Bags-launched bonus
             priority = _assign_priority(token)
@@ -105,14 +109,7 @@ def poll_bags_launches(self) -> dict:
             db.add(case)
             db.flush()
 
-            new_cases += 1
-
-            # Dispatch investigation
-            celery_app.send_task(
-                "workers.discovery.run_autonomous_investigation",
-                args=[str(case.case_id), str(project.project_id)],
-                queue="discovery",
-            )
+            pending.append([str(case.case_id), str(project.project_id)])
 
             logger.info(
                 "Discovered new Bags token: %s (%s) — priority=%s",
@@ -121,8 +118,17 @@ def poll_bags_launches(self) -> dict:
 
         db.commit()
 
-    logger.info("Bags poll complete: %d new cases created", new_cases)
-    return {"status": "ok", "new_cases": new_cases}
+    # Dispatch only after commit: a fast worker could otherwise look the case up
+    # before it exists, give up, and the token would never be investigated.
+    for args in pending:
+        celery_app.send_task(
+            "workers.discovery.run_autonomous_investigation",
+            args=args,
+            queue="discovery",
+        )
+
+    logger.info("Bags poll complete: %d new cases created", len(pending))
+    return {"status": "ok", "new_cases": len(pending)}
 
 
 # ── Helius Webhook Handler (§11.1) ─────────────────────────────────────────

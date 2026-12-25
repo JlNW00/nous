@@ -234,6 +234,8 @@ CREATE TABLE score_history (
 -- ── Indexes ────────────────────────────────────────────────────────────────
 
 CREATE INDEX idx_project_aliases_value ON project_aliases USING gin (alias_value gin_trgm_ops);
+CREATE INDEX idx_projects_primary_contract ON projects (primary_contract);
+CREATE INDEX idx_reports_created_at ON reports (created_at DESC);
 CREATE INDEX idx_cases_project_id ON cases (project_id);
 CREATE INDEX idx_cases_status ON cases (status);
 CREATE INDEX idx_wallets_address ON wallets (address);
