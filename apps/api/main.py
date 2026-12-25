@@ -65,15 +65,23 @@ async def health() -> dict[str, str]:
 
 
 @app.post("/investigate")
-async def investigate(req: AnalyzeRequest) -> dict[str, Any]:
+def investigate(req: AnalyzeRequest) -> dict[str, Any]:
     """
     Run a full investigation synchronously.
+    Deliberately not `async`: the pipeline is blocking, so FastAPI must run it
+    in its threadpool or it freezes every other request.
     Fetches data, calculates signals, scores, and returns a complete report.
     No Celery/Redis required.
     """
     from workers.fetch.investigate import run_investigation
 
     with get_sync_session() as db:
+        # Requests now overlap: serialize find-or-create per token so two
+        # simultaneous submissions can't create duplicate projects.
+        address = req.token_address or req.contract_address
+        if address:
+            db.execute(select(func.pg_advisory_xact_lock(func.hashtext(address))))
+
         # Resolve or create project
         project = (
             db.query(Project)
@@ -98,16 +106,17 @@ async def investigate(req: AnalyzeRequest) -> dict[str, Any]:
             status=CaseStatus.CREATED.value,
         )
         db.add(case)
-        db.flush()
+        db.commit()  # releases the lock before the slow part
 
         # Run the full pipeline
         try:
             report = run_investigation(db, case, project)
         except Exception as exc:
             logger.exception("Investigation failed for %s", req.token_address)
+            db.rollback()
             case.status = CaseStatus.FAILED.value
             db.commit()
-            raise HTTPException(status_code=500, detail=f"Investigation failed: {exc}")
+            raise HTTPException(status_code=500, detail=f"Investigation failed: {exc}") from exc
 
         db.commit()
 
@@ -395,7 +404,7 @@ async def get_feed(
 
 
 @app.get("/partner/stats")
-async def get_partner_stats() -> dict[str, Any]:
+def get_partner_stats() -> dict[str, Any]:
     """Fetch partner fee earnings from Bags API."""
     if not settings.bags_api_key:
         return {"error": "BAGS_API_KEY not configured", "earnings": {}}
