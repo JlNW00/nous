@@ -12,14 +12,14 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from packages.common.celery_app import celery_app
 from packages.common.config import settings
 from packages.common.database import get_sync_session
 from packages.common.enums import CaseStatus, CasePriority, TriggerSource
-from packages.common.models import Case, Job, Project, ProjectAlias
+from packages.common.models import Case, Job, Project, ProjectAlias, Report
 
 logger = logging.getLogger(__name__)
 
@@ -212,6 +212,14 @@ def run_autonomous_investigation(self, case_id: str, project_id: str) -> dict:
             if not case or not project:
                 return {"error": "case_or_project_not_found"}
 
+            previous_verdict = (
+                db.query(Report.verdict)
+                .filter(Report.case_id == case.case_id)
+                .order_by(Report.version.desc())
+                .limit(1)
+                .scalar()
+            )
+
             report = run_investigation(db, case, project)
             db.commit()
 
@@ -226,14 +234,17 @@ def run_autonomous_investigation(self, case_id: str, project_id: str) -> dict:
         # No follow-up dispatch needed — prevents duplicate reports.
 
         # Dispatch poster agent to auto-post verdict (if confidence threshold met)
-        try:
-            celery_app.send_task(
-                "agents.poster.post_verdict",
-                args=[case_id],
-                queue="reporting",
-            )
-        except Exception as post_exc:
-            logger.warning("Failed to dispatch poster agent: %s", post_exc)
+        # Only for a first report or a changed verdict, so the daily sweep
+        # never re-posts the same call.
+        if report.get("verdict") != previous_verdict:
+            try:
+                celery_app.send_task(
+                    "agents.poster.post_verdict",
+                    args=[case_id],
+                    queue="reporting",
+                )
+            except Exception as post_exc:
+                logger.warning("Failed to dispatch poster agent: %s", post_exc)
 
         return {
             "status": "ok",
@@ -258,7 +269,9 @@ def run_autonomous_investigation(self, case_id: str, project_id: str) -> dict:
 @celery_app.task(name="workers.discovery.reinvestigate_active_cases", bind=True)
 def reinvestigate_active_cases(self) -> dict:
     """
-    Scheduled: re-investigate all active cases every 24 hours.
+    Scheduled: every 24 hours, re-investigate published cases opened within
+    REINVESTIGATE_WINDOW_DAYS. Unbounded, provider and LLM spend would grow
+    with every token ever seen.
     Also triggered by price spikes or volume anomalies.
     """
     logger.info("Starting re-investigation sweep")
@@ -267,7 +280,12 @@ def reinvestigate_active_cases(self) -> dict:
     with get_sync_session() as db:
         active_cases = (
             db.query(Case)
-            .filter(Case.status == CaseStatus.PUBLISHED.value)
+            .filter(
+                Case.status == CaseStatus.PUBLISHED.value,
+                Case.created_at
+                >= datetime.now(timezone.utc)
+                - timedelta(days=settings.reinvestigate_window_days),
+            )
             .all()
         )
 

@@ -100,6 +100,9 @@ class Settings:
     case_max_depth: int = field(
         default_factory=lambda: int(os.environ.get("CASE_MAX_DEPTH", "5"))
     )
+    reinvestigate_window_days: int = field(
+        default_factory=lambda: int(os.environ.get("REINVESTIGATE_WINDOW_DAYS", "7"))
+    )
     case_budget_limit_usd: float = field(
         default_factory=lambda: float(os.environ.get("CASE_BUDGET_LIMIT_USD", "0.50"))
     )
