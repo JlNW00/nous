@@ -105,9 +105,9 @@ export default function FeedPage() {
 function FeedCard({ item }: { item: FeedItem }) {
   const verdict = item.verdict as Verdict;
   const vc = VERDICT_CONFIG[verdict] || VERDICT_CONFIG.larp;
-  const color = scoreColor(item.credibility_score);
+  const color = scoreColor(item.credibility_score ?? 0);
 
-  const timeAgo = getTimeAgo(item.published_at);
+  const timeAgo = item.investigated_at ? getTimeAgo(item.investigated_at) : "unknown";
 
   return (
     <Link href={`/report/${item.case_id}`}>
@@ -120,7 +120,7 @@ function FeedCard({ item }: { item: FeedItem }) {
               style={{ borderColor: color }}
             >
               <span className="text-lg font-bold font-mono" style={{ color }}>
-                {item.credibility_score.toFixed(0)}
+                {item.credibility_score?.toFixed(0) ?? "—"}
               </span>
             </div>
 
@@ -128,7 +128,7 @@ function FeedCard({ item }: { item: FeedItem }) {
             <div className="flex-1 min-w-0 space-y-1.5">
               <div className="flex items-center gap-2 flex-wrap">
                 <span className="font-semibold text-base truncate">
-                  {item.project_name}
+                  {item.name}
                 </span>
                 {item.symbol && (
                   <span className="text-sm text-muted-foreground">({item.symbol})</span>
@@ -158,11 +158,11 @@ function FeedCard({ item }: { item: FeedItem }) {
                   <Clock className="h-3 w-3" />
                   {timeAgo}
                 </span>
-                {item.primary_contract && (
+                {item.contract && (
                   <>
                     <span>&middot;</span>
                     <span className="font-mono">
-                      {item.primary_contract.slice(0, 6)}...{item.primary_contract.slice(-4)}
+                      {item.contract.slice(0, 6)}...{item.contract.slice(-4)}
                     </span>
                   </>
                 )}
@@ -170,9 +170,9 @@ function FeedCard({ item }: { item: FeedItem }) {
             </div>
 
             {/* Bags trade link */}
-            {item.bags_trade_url && (
+            {item.bags_partner_cta && (
               <a
-                href={item.bags_trade_url}
+                href={item.bags_partner_cta}
                 target="_blank"
                 rel="noopener noreferrer"
                 onClick={(e) => e.stopPropagation()}
