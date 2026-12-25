@@ -10,7 +10,8 @@ import hashlib
 import json
 import logging
 import uuid
-from datetime import datetime, timezone
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -133,197 +134,200 @@ def run_investigation(db: Session, case: Case, project: Project) -> dict[str, An
     return report_json
 
 
+def _run_parallel(jobs: dict[str, Callable[[], Any]]) -> dict[str, Any]:
+    """Run blocking provider calls concurrently; a failed call is logged and omitted."""
+    if not jobs:
+        return {}
+    results: dict[str, Any] = {}
+    with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        futures = {name: pool.submit(fn) for name, fn in jobs.items()}
+        for name, future in futures.items():
+            try:
+                results[name] = future.result()
+            except Exception as exc:
+                logger.exception("Provider call %s failed: %s", name, exc)
+    return results
+
+
+def _deployer_from_tx(creation_tx: dict[str, Any] | None) -> str | None:
+    """The deployer is the fee payer of the token's creation transaction."""
+    if not creation_tx:
+        return None
+    if "feePayer" in creation_tx:
+        return creation_tx["feePayer"]
+    keys = creation_tx.get("transaction", {}).get("message", {}).get("accountKeys", [])
+    if not keys:
+        return None
+    return keys[0].get("pubkey") if isinstance(keys[0], dict) else keys[0]
+
+
+def _fetch_github(owner: str, repo: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    from workers.fetch.adapters.github import GitHubAdapter
+
+    gh = GitHubAdapter()
+    try:
+        repo_info = gh.get_repo_info(owner, repo)
+        commits = None
+        if repo_info.get("exists"):
+            try:
+                commits = gh.get_recent_commit_activity(owner, repo)
+            except Exception as exc:
+                logger.warning("GitHub commit fetch failed: %s", exc)
+        return repo_info, commits
+    finally:
+        gh.close()
+
+
 def _fetch_all_data(
     db: Session, case: Case, project: Project
 ) -> dict[str, Any]:
-    """Fetch from all available providers and store evidence."""
+    """
+    Fetch from all available providers and store evidence.
+
+    Provider calls run in two parallel waves: the second needs the deployer and
+    links found by the first. Threads only do network I/O; the DB session is not
+    thread-safe, so every write happens here, between waves.
+    """
+    from workers.fetch.adapters.bags import BagsAdapter
+    from workers.fetch.adapters.dexscreener import DexScreenerAdapter
+    from workers.fetch.adapters.github import GitHubAdapter
+    from workers.fetch.adapters.helius import HeliusAdapter
+    from workers.fetch.adapters.infrastructure import InfrastructureAdapter
+
     evidence: dict[str, Any] = {}
+    mint = project.primary_contract
+    adapters: list[Any] = []
+    helius: HeliusAdapter | None = None
 
-    # ── Helius: token + wallet data ─────────────────────────────────
-    if project.chain == "solana" and project.primary_contract:
-        try:
-            from workers.fetch.adapters.helius import HeliusAdapter
+    try:
+        # ── Wave 1: everything that needs only the token address ────────
+        wave1: dict[str, Callable[[], Any]] = {}
+        if mint:
+            dex = DexScreenerAdapter()
+            adapters.append(dex)
+            wave1["market"] = lambda: dex.get_market_summary(mint)
 
-            helius = HeliusAdapter()
+        if mint and project.chain == "solana":
+            try:
+                helius = HeliusAdapter()
+                adapters.append(helius)
+                wave1["token_metadata"] = lambda: helius.get_token_metadata(mint)
+                wave1["top_holders"] = lambda: helius.get_top_holders(mint)
+                wave1["_creation_tx"] = lambda: helius.get_token_creation_tx(mint)
+            except ValueError as exc:
+                logger.warning("Helius adapter unavailable: %s", exc)
+            try:
+                bags = BagsAdapter()
+                adapters.append(bags)
+                wave1["bags"] = lambda: bags.get_token_info(mint)
+            except ValueError as exc:
+                logger.warning("Bags adapter unavailable: %s", exc)
 
-            # Token metadata
-            logger.info("Fetching token metadata from Helius...")
-            token_meta = helius.get_token_metadata(project.primary_contract)
-            evidence["token_metadata"] = token_meta
+        evidence.update(_run_parallel(wave1))
+
+        if "token_metadata" in evidence:
+            token_meta = evidence["token_metadata"]
             _store_evidence(db, case.case_id, "on_chain", "helius", token_meta)
-
-            # Update project with discovered metadata
             if token_meta.get("symbol") and not project.symbol:
                 project.symbol = token_meta["symbol"]
             if token_meta.get("name") and project.canonical_name.startswith("unknown-"):
                 project.canonical_name = token_meta["name"]
             db.flush()
 
-            # Top holders
-            logger.info("Fetching top holders from Helius...")
-            holders = helius.get_top_holders(project.primary_contract)
-            evidence["top_holders"] = holders
+        if "top_holders" in evidence:
             _store_evidence(db, case.case_id, "on_chain", "helius", {
-                "top_holders": holders,
-                "mint": project.primary_contract,
+                "top_holders": evidence["top_holders"],
+                "mint": mint,
+            })
+        if "market" in evidence:
+            _store_evidence(db, case.case_id, "market", "dexscreener", evidence["market"])
+        if "bags" in evidence:
+            _store_evidence(db, case.case_id, "market", "bags", evidence["bags"])
+            if evidence.get("_creation_tx"):
+                evidence["bags"]["bags_launched_helius"] = BagsAdapter.is_bags_launched(
+                    evidence["_creation_tx"]
+                )
+
+        deployer = None
+        if "_creation_tx" in evidence:
+            deployer = _deployer_from_tx(evidence["_creation_tx"])
+            evidence["deployer_address"] = deployer
+        if deployer:
+            _store_deployer(db, case, mint, deployer)
+
+        # ── Wave 2: follow-ups on what wave 1 found ─────────────────────
+        wave2: dict[str, Callable[[], Any]] = {}
+        if helius and deployer:
+            wave2["funding_chain"] = lambda: helius.trace_funding_source(deployer, max_depth=3)
+
+        github_url = _extract_github_url(evidence)
+        parsed = GitHubAdapter.parse_github_url(github_url) if github_url else None
+        if parsed:
+            wave2["_github"] = lambda: _fetch_github(*parsed)
+
+        infra_urls = _extract_website_urls(evidence)
+        if infra_urls:
+            infra = InfrastructureAdapter()
+            adapters.append(infra)
+            wave2["infrastructure"] = lambda: infra.probe_domain_summary(infra_urls)
+
+        found = _run_parallel(wave2)
+    finally:
+        for adapter in adapters:
+            adapter.close()
+
+    if deployer:
+        evidence["funding_chain"] = found.get("funding_chain", [])
+        if evidence["funding_chain"]:
+            _store_evidence(db, case.case_id, "on_chain", "helius", {
+                "funding_chain": evidence["funding_chain"],
+                "deployer_address": deployer,
             })
 
-            # Deployer identification
-            logger.info("Identifying deployer...")
-            creation_tx = helius.get_token_creation_tx(project.primary_contract)
-            evidence["_creation_tx"] = creation_tx
-            deployer = None
-            if creation_tx:
-                if "feePayer" in creation_tx:
-                    deployer = creation_tx["feePayer"]
-                elif "transaction" in creation_tx:
-                    msg = creation_tx["transaction"].get("message", {})
-                    acct_keys = msg.get("accountKeys", [])
-                    if acct_keys:
-                        first = acct_keys[0]
-                        deployer = first.get("pubkey") if isinstance(first, dict) else first
-            evidence["deployer_address"] = deployer
+    if "_github" in found:
+        repo_info, commits = found["_github"]
+        evidence["github_repo"] = repo_info
+        _store_evidence(db, case.case_id, "code", "github", repo_info)
+        if commits is not None:
+            evidence["github_commits"] = commits
+            _store_evidence(db, case.case_id, "code", "github", commits)
 
-            if deployer:
-                # Store deployer wallet
-                existing_wallet = db.query(Wallet).filter(
-                    Wallet.chain == "solana",
-                    Wallet.address == deployer,
-                ).first()
-                if not existing_wallet:
-                    db.add(Wallet(chain="solana", address=deployer))
-                    db.flush()
-
-                # Store contract with deployer link
-                existing_contract = db.query(Contract).filter(
-                    Contract.chain == "solana",
-                    Contract.address == project.primary_contract,
-                ).first()
-                if not existing_contract:
-                    wallet = db.query(Wallet).filter(
-                        Wallet.chain == "solana",
-                        Wallet.address == deployer,
-                    ).first()
-                    db.add(Contract(
-                        chain="solana",
-                        address=project.primary_contract,
-                        contract_type="token",
-                        deployer_wallet_id=wallet.wallet_id if wallet else None,
-                    ))
-                    db.flush()
-
-                _store_evidence(db, case.case_id, "on_chain", "helius", {
-                    "deployer_address": deployer,
-                    "contract_address": project.primary_contract,
-                    "chain": "solana",
-                })
-
-                # Funding trace
-                logger.info("Tracing funding source for deployer %s...", deployer[:16])
-                try:
-                    funding = helius.trace_funding_source(deployer, max_depth=3)
-                    evidence["funding_chain"] = funding
-                    if funding:
-                        _store_evidence(db, case.case_id, "on_chain", "helius", {
-                            "funding_chain": funding,
-                            "deployer_address": deployer,
-                        })
-                except Exception as exc:
-                    logger.warning("Funding trace failed: %s", exc)
-                    evidence["funding_chain"] = []
-
-            helius.close()
-
-        except ValueError as exc:
-            logger.warning("Helius adapter unavailable: %s", exc)
-        except Exception as exc:
-            logger.exception("Helius fetch failed: %s", exc)
-
-    # ── DexScreener: market data ────────────────────────────────────
-    if project.primary_contract:
-        try:
-            from workers.fetch.adapters.dexscreener import DexScreenerAdapter
-
-            dex = DexScreenerAdapter()
-
-            logger.info("Fetching market data from DexScreener...")
-            market = dex.get_market_summary(project.primary_contract)
-            evidence["market"] = market
-            _store_evidence(db, case.case_id, "market", "dexscreener", market)
-
-            dex.close()
-
-        except Exception as exc:
-            logger.exception("DexScreener fetch failed: %s", exc)
-
-    # ── Bags: launchpad data ─────────────────────────────────────────
-    if project.chain == "solana" and project.primary_contract:
-        try:
-            from workers.fetch.adapters.bags import BagsAdapter
-
-            bags = BagsAdapter()
-
-            logger.info("Fetching Bags token data...")
-            bags_info = bags.get_token_info(project.primary_contract)
-            evidence["bags"] = bags_info
-            _store_evidence(db, case.case_id, "market", "bags", bags_info)
-
-            # Also check Helius creation tx for Bags signer
-            creation_tx = evidence.get("_creation_tx")
-            if creation_tx:
-                bags_info["bags_launched_helius"] = BagsAdapter.is_bags_launched(creation_tx)
-
-            bags.close()
-
-        except ValueError as exc:
-            logger.warning("Bags adapter unavailable: %s", exc)
-        except Exception as exc:
-            logger.exception("Bags fetch failed: %s", exc)
-
-    # ── GitHub: repository metadata and commit activity ─────────────
-    github_url = _extract_github_url(evidence)
-    if github_url:
-        try:
-            from workers.fetch.adapters.github import GitHubAdapter
-
-            gh = GitHubAdapter()
-            parsed = GitHubAdapter.parse_github_url(github_url)
-            if parsed:
-                owner, repo = parsed
-
-                logger.info("Fetching GitHub repo info for %s/%s...", owner, repo)
-                repo_info = gh.get_repo_info(owner, repo)
-                evidence["github_repo"] = repo_info
-                _store_evidence(db, case.case_id, "code", "github", repo_info)
-
-                if repo_info.get("exists"):
-                    logger.info("Fetching recent commits for %s/%s...", owner, repo)
-                    commit_data = gh.get_recent_commit_activity(owner, repo)
-                    evidence["github_commits"] = commit_data
-                    _store_evidence(db, case.case_id, "code", "github", commit_data)
-
-            gh.close()
-
-        except Exception as exc:
-            logger.exception("GitHub fetch failed: %s", exc)
-
-    # ── Infrastructure: DNS/HTTP probing of project websites ────────
-    infra_urls = _extract_website_urls(evidence)
-    if infra_urls:
-        try:
-            from workers.fetch.adapters.infrastructure import InfrastructureAdapter
-
-            infra = InfrastructureAdapter()
-            logger.info("Probing infrastructure for %d URL(s)...", len(infra_urls))
-            infra_result = infra.probe_domain_summary(infra_urls)
-            evidence["infrastructure"] = infra_result
-            _store_evidence(db, case.case_id, "infrastructure", "http_probe", infra_result)
-            infra.close()
-
-        except Exception as exc:
-            logger.exception("Infrastructure probe failed: %s", exc)
+    if "infrastructure" in found:
+        evidence["infrastructure"] = found["infrastructure"]
+        _store_evidence(
+            db, case.case_id, "infrastructure", "http_probe", found["infrastructure"]
+        )
 
     return evidence
+
+
+def _store_deployer(db: Session, case: Case, mint: str, deployer: str) -> None:
+    """Upsert the deployer wallet and its contract, and record the link as evidence."""
+    wallet = db.query(Wallet).filter(
+        Wallet.chain == "solana", Wallet.address == deployer
+    ).first()
+    if not wallet:
+        wallet = Wallet(chain="solana", address=deployer)
+        db.add(wallet)
+        db.flush()
+
+    contract_exists = db.query(Contract.contract_id).filter(
+        Contract.chain == "solana", Contract.address == mint
+    ).first()
+    if not contract_exists:
+        db.add(Contract(
+            chain="solana",
+            address=mint,
+            contract_type="token",
+            deployer_wallet_id=wallet.wallet_id,
+        ))
+        db.flush()
+
+    _store_evidence(db, case.case_id, "on_chain", "helius", {
+        "deployer_address": deployer,
+        "contract_address": mint,
+        "chain": "solana",
+    })
 
 
 def _store_evidence(
