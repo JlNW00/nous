@@ -20,6 +20,20 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, relationship
 
+from packages.common import enums
+
+
+def _pg_enum(python_enum: type, name: str) -> Enum:
+    """Bind strings as an enum type that docs/schema.sql already created.
+
+    asyncpg sends typed parameters, so a Text column here makes Postgres reject
+    every insert into an enum column.
+    """
+    return Enum(*(member.value for member in python_enum), name=name, create_type=False)
+
+
+ChainType = _pg_enum(enums.Chain, "chain_enum")
+
 
 class Base(DeclarativeBase):
     pass
@@ -34,7 +48,7 @@ class Project(Base):
     project_id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     canonical_name = Column(Text, nullable=False)
     symbol = Column(Text)
-    chain = Column(Text, nullable=False)
+    chain = Column(ChainType, nullable=False)
     primary_contract = Column(Text)
     primary_domain = Column(Text)
     status = Column(Text, nullable=False, default="active")
@@ -52,7 +66,7 @@ class ProjectAlias(Base):
 
     alias_id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     project_id = Column(UUID(as_uuid=True), ForeignKey("projects.project_id", ondelete="CASCADE"), nullable=False)
-    alias_type = Column(Text, nullable=False)
+    alias_type = Column(_pg_enum(enums.AliasType, "alias_type_enum"), nullable=False)
     alias_value = Column(Text, nullable=False)
     created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
 
@@ -64,9 +78,9 @@ class Case(Base):
 
     case_id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     project_id = Column(UUID(as_uuid=True), ForeignKey("projects.project_id", ondelete="CASCADE"), nullable=False)
-    trigger_source = Column(Text, nullable=False)
-    priority = Column(Text, nullable=False, default="medium")
-    status = Column(Text, nullable=False, default="created")
+    trigger_source = Column(_pg_enum(enums.TriggerSource, "trigger_source_enum"), nullable=False)
+    priority = Column(_pg_enum(enums.CasePriority, "case_priority"), nullable=False, default="medium")
+    status = Column(_pg_enum(enums.CaseStatus, "case_status"), nullable=False, default="created")
     created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
     updated_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -83,7 +97,7 @@ class Wallet(Base):
     __table_args__ = (UniqueConstraint("chain", "address"),)
 
     wallet_id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    chain = Column(Text, nullable=False)
+    chain = Column(ChainType, nullable=False)
     address = Column(Text, nullable=False)
     first_seen_at = Column(DateTime(timezone=True))
     label = Column(Text)
@@ -96,9 +110,9 @@ class Contract(Base):
     __table_args__ = (UniqueConstraint("chain", "address"),)
 
     contract_id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    chain = Column(Text, nullable=False)
+    chain = Column(ChainType, nullable=False)
     address = Column(Text, nullable=False)
-    contract_type = Column(Text)
+    contract_type = Column(_pg_enum(enums.ContractType, "contract_type_enum"))
     deploy_tx = Column(Text)
     deployer_wallet_id = Column(UUID(as_uuid=True), ForeignKey("wallets.wallet_id"))
     created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
@@ -129,7 +143,7 @@ class SocialAccount(Base):
     __table_args__ = (UniqueConstraint("platform", "handle"),)
 
     account_id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    platform = Column(Text, nullable=False)
+    platform = Column(_pg_enum(enums.Platform, "platform_enum"), nullable=False)
     handle = Column(Text, nullable=False)
     profile_url = Column(Text)
     created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
@@ -141,7 +155,7 @@ class RawEvidence(Base):
 
     evidence_id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     case_id = Column(UUID(as_uuid=True), ForeignKey("cases.case_id", ondelete="CASCADE"), nullable=False)
-    source_type = Column(Text, nullable=False)
+    source_type = Column(_pg_enum(enums.SourceType, "source_type_enum"), nullable=False)
     provider = Column(Text, nullable=False)
     fetched_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
     payload_json = Column(JSONB, nullable=False)
@@ -172,7 +186,7 @@ class Report(Base):
     report_id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     case_id = Column(UUID(as_uuid=True), ForeignKey("cases.case_id", ondelete="CASCADE"), nullable=False)
     version = Column(Integer, nullable=False, default=1)
-    verdict = Column(Text)
+    verdict = Column(_pg_enum(enums.Verdict, "verdict_enum"))
     credibility_score = Column(Float)
     confidence = Column(Float)
     report_json = Column(JSONB, nullable=False)
@@ -201,9 +215,9 @@ class ProjectLink(Base):
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     project_id = Column(UUID(as_uuid=True), ForeignKey("projects.project_id", ondelete="CASCADE"), nullable=False)
-    linked_object_type = Column(Text, nullable=False)
+    linked_object_type = Column(_pg_enum(enums.LinkedObjectType, "linked_object_type_enum"), nullable=False)
     linked_object_id = Column(UUID(as_uuid=True), nullable=False)
-    relation_type = Column(Text, nullable=False)
+    relation_type = Column(_pg_enum(enums.RelationType, "relation_type_enum"), nullable=False)
     created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
 
     project = relationship("Project", back_populates="links")
@@ -225,7 +239,7 @@ class Job(Base):
     job_id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     job_type = Column(Text, nullable=False)
     case_id = Column(UUID(as_uuid=True), ForeignKey("cases.case_id", ondelete="SET NULL"))
-    status = Column(Text, nullable=False, default="pending")
+    status = Column(_pg_enum(enums.JobStatus, "job_status"), nullable=False, default="pending")
     attempts = Column(Integer, nullable=False, default=0)
     max_attempts = Column(Integer, nullable=False, default=3)
     error_message = Column(Text)
